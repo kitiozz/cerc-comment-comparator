@@ -2,7 +2,24 @@
 
 A tool that checks whether stakeholder comments on a **draft regulation** were adopted in the **final regulation**. For each comment it returns **Accepted**, **Partially Accepted** or **Rejected**, together with the exact sentence from the final regulation that supports the verdict, so every result can be checked by a person.
 
-## Run the model
+## Run the Python comparator
+
+Use Python 3.12 or later. Install the dependencies and copy `.env.example` to `.env`. Set `GEMINI_API_KEY` in the local file. On Windows, the native dependencies require the Microsoft Visual C++ x64 runtime.
+
+```bash
+python -m pip install -r requirements.txt
+python main.py --comments comments.pdf --draft draft.pdf --final final.pdf --output comparison.json
+```
+
+The Python CLI accepts PDFs with selectable text. Run OCR on scanned files before using them. The draft is optional. The parser recognizes numbered submissions and formal comment letters with topic headings and ordered requests. Review extracted comments when working with unfamiliar formats.
+
+PyMuPDF extracts text. The local all-MiniLM-L6-v2 model embeds regulation passages and stakeholder requests. The CLI indexes the draft and final passages by document role in a local ChromaDB collection and retrieves relevant pages by cosine similarity. Gemini returns a verdict, and the CLI checks each quote against the full extracted final regulation. The JSON report records retrieved page numbers and evidence provenance.
+
+ChromaDB runs locally in memory by default. Pass `--chroma-dir .chroma/db` to retain a separate collection per comparison on disk. The first run downloads the embedding model into `.chroma/embeddings`. Gemini receives each comment and the retrieved passages for classification. The CLI has no browser interface.
+
+Run `python -m unittest discover -s test -p "test_*.py"` to test comment parsing, vector retrieval, and evidence verification.
+
+## Existing Node.js CLI and API
 
 Use Node.js 22 or later. Install dependencies, then copy `.env.example` to `.env` and set `GEMINI_API_KEY`.
 
@@ -30,6 +47,8 @@ Run `npm run dev` to start the Express API on port 3000, or use `npm run build` 
 
 ## Project structure
 
+- `main.py` runs the Python comparator with PyMuPDF, Gemini embeddings, and ChromaDB.
+- `comment_parser.py` extracts and splits stakeholder comments in the Python workflow.
 - `verify.ts` runs the comparator from the command line.
 - `server.ts` exposes the analysis API.
 - `src/services/` contains comment parsing, BM25 retrieval, and evidence verification.

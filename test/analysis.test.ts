@@ -12,6 +12,47 @@ import {
   NO_ADOPTING_PROVISION,
 } from '../src/services/analysis';
 import { searchParagraphs, splitIntoClauses, buildQueries } from '../src/services/bm25';
+import { parseCommentsFromText } from '../src/services/commentParser';
+
+test('parses topic headings and distinct requests from a formal PDF letter', () => {
+  const text = [
+    'Letterhead and mailing address',
+    'Dear Commissioners:',
+    'We appreciate the opportunity to comment on this proposal.',
+    '',
+    'Exceptions for Emergency Reporting',
+    '',
+    'The exception needs changes in two respects.',
+    ' '.repeat(49),
+    '1',
+    'Reference material in a footnote.',
+    '',
+    'May 9, 2022',
+    'Page Two',
+    '',
+    'First, extend the exception to public safety.',
+    '',
+    'Second, allow local officials to authorize a delay.',
+    '',
+    'Annual Recordkeeping Requirements',
+    '',
+    'Please accept electronic records instead of requiring paper copies.',
+    '',
+    'Conclusion',
+    '',
+    'Thank you for considering these requests.',
+    'Sincerely,',
+    'Signature',
+  ].join('\r\n');
+
+  const items = parseCommentsFromText(text);
+  assert.deepEqual(items.map((item) => item.suggestion), [
+    'First, extend the exception to public safety.',
+    'Second, allow local officials to authorize a delay.',
+    'Please accept electronic records instead of requiring paper copies.',
+  ]);
+  assert.equal(items[1].body, items[1].suggestion);
+});
 
 const FINAL = [
   '4. Amendment of Regulation 7.- The deviation charge for a general seller shall be computed on the basis of the weighted average of the contract rates of all such contracts or transactions.',

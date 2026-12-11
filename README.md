@@ -13,7 +13,7 @@ npm run verify -- --comments=comments.pdf --final=final.pdf --draft=draft.pdf --
 
 The command uses the bundled CERC benchmark documents. Substitute your own file paths to evaluate another regulation. Pass `--draft=` to omit draft context. The output is a JSON report with verdicts, evidence, and summary counts.
 
-The comparator accepts PDF, DOCX, XLSX, XLS, TXT, MD, CSV, JSON, XML, and HTML. Scanned PDFs must be OCR-processed first. The comment parser is layout-sensitive, so inspect the results when working with unfamiliar formats.
+The comparator accepts PDF, DOCX, XLSX, XLS, TXT, MD, CSV, JSON, XML, and HTML. Scanned PDFs must be OCR-processed first. The parser recognizes numbered submissions and formal letters with topic headings and ordered requests. Inspect the results when working with unfamiliar document layouts.
 
 ## How it works
 

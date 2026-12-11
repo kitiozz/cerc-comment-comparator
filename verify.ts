@@ -139,6 +139,7 @@ ${finalCtx.text || 'No final text provided'}
 
 TASK:
 Compare the request with the final document, using the draft only as background, and evaluate every material part of Comment #${comment.number}.
+Base the verdict on the specific changes requested in this comment. Treat background and examples as context. If a request assigns a decision to a specific party, assess whether the final rule gives that party the requested authority.
 Output strictly the JSON object.`;
 
   let attempts = 0;
@@ -155,6 +156,28 @@ Output strictly the JSON object.`;
           systemInstruction: SYSTEM_PROMPT,
           temperature: 0.0,
           responseMimeType: 'application/json',
+          responseJsonSchema: {
+            type: 'object',
+            properties: {
+              clause_id: { type: 'string' },
+              issue_flagged: { type: 'string' },
+              exact_quote_from_comment: { type: 'string' },
+              exact_quote_from_final_gazette: { type: 'string' },
+              classification_status: {
+                type: 'string',
+                enum: ['ACCEPTED', 'PARTIALLY ACCEPTED', 'REJECTED'],
+              },
+              justification: { type: 'string' },
+            },
+            required: [
+              'clause_id',
+              'issue_flagged',
+              'exact_quote_from_comment',
+              'exact_quote_from_final_gazette',
+              'classification_status',
+              'justification',
+            ],
+          },
         },
       });
 

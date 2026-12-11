@@ -22,7 +22,7 @@ import type { ParsedComment } from './src/types';
  * Usage:
  *   npx tsx verify.ts --comments=comments.pdf --final=final.pdf [--draft=draft.pdf] [--output=results.json]
  *
- * Same pipeline as the web app: clean text -> (BM25 retrieval if the document is long)
+ * Analysis pipeline: clean text -> (BM25 retrieval if the document is long)
  * -> Gemini classification -> check the cited quote exists in the final text -> downgrade ungrounded verdicts.
  */
 
@@ -235,7 +235,7 @@ async function main() {
     process.exit(1);
   }
 
-  // 2. Split comments (same parser as the web app) and clean the regulation text once
+  // 2. Split comments and clean the regulation text once
   const commentsList = parseCommentsFromText(commentsText);
   const cleanedFinal = cleanContextForLLM(finalText);
   const cleanedDraft = cleanContextForLLM(draftText);

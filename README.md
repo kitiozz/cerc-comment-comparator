@@ -2,97 +2,44 @@
 
 A tool that checks whether stakeholder comments on a **draft regulation** were adopted in the **final regulation**. For each comment it returns **Accepted**, **Partially Accepted** or **Rejected**, together with the exact sentence from the final regulation that supports the verdict, so every result can be checked by a person.
 
-The bundled electricity-sector documents are optional demonstration data only. The analysis workflow is domain-neutral: upload a Draft, stakeholder Comments, and a Final document from any regulatory subject area, industry, regulator, or jurisdiction.
+## Run the model
 
-## What it does
-
-1. Lets users upload their own Draft, Comments, and Final documents for each comparison.
-2. Splits the comments file into individual comments (you can review and edit them before running).
-3. Extracts text from supported formats while preserving multilingual content.
-4. Sends **one comment at a time** to Gemini 2.5 Flash together with the regulation text. The model must classify the comment and quote the supporting sentence from the final regulation verbatim.
-5. **Checks the quote**: the server looks for the cited text in the final regulation and records which paragraph it came from.
-6. **Guardrail**: if the model says Accepted but its quote cannot be found, the verdict is downgraded.
-7. Shows results in a dashboard (filters, search, "locate in document") and exports them to Excel.
-
-## Tech stack
-
-- **Frontend:** React 18, Vite, Tailwind CSS 4
-- **Backend:** Node.js, Express, TypeScript (`tsx` for development)
-- **Model:** Google Gemini 2.5 Flash via `@google/genai`
-- **Documents:** `pdf-parse` (PDF), `mammoth` (DOCX), `xlsx` (XLS/XLSX and export), `multer` (uploads)
-- **Retrieval:** BM25 (own implementation in `src/services/bm25.ts`), used for long documents
-
-## Project structure
-
-```
-server.ts                      Express API: extract, analyze-comment, export-excel
-verify.ts                      Command-line version of the same pipeline
-src/
-  App.tsx, components/         Dashboard UI
-  services/
-    analysis.ts                Cleaning, context selection, evidence check, guardrail, result normalisation
-    bm25.ts                    BM25 ranking, clause splitting, query building
-    commentParser.ts           Regex-based comment splitter
-  data/sampleDataset.ts        Static demo cases shown before anything is uploaded
-test/analysis.test.ts          Unit tests for the logic in analysis.ts and bm25.ts
-comments.pdf, draft.pdf, final.pdf   Bundled benchmark documents
-results.json, results.xlsx     Example output from the CLI on the benchmark
-```
-
-## Setup
+Use Node.js 22 or later. Install dependencies, then copy `.env.example` to `.env` and set `GEMINI_API_KEY`.
 
 ```bash
 npm install
-cp .env.example .env      # then put your key in GEMINI_API_KEY
-npm run dev               # web app at http://localhost:3000
+npm run verify -- --comments=comments.pdf --final=final.pdf --draft=draft.pdf --output=comparison.json
 ```
 
-Other commands:
+The command uses the bundled CERC benchmark documents. Substitute your own file paths to evaluate another regulation. Pass `--draft=` to omit draft context. The output is a JSON report with verdicts, evidence, and summary counts.
 
-```bash
-npm run verify -- --comments=comments.pdf --final=final.pdf --draft=draft.pdf --output=results.json
-npm test                  # unit tests
-npm run lint              # type check (src, server.ts, verify.ts, tests)
-npm run build && npm start
-```
+The comparator accepts PDF, DOCX, XLSX, XLS, TXT, MD, CSV, JSON, XML, and HTML. Scanned PDFs must be OCR-processed first. The comment parser is layout-sensitive, so inspect the results when working with unfamiliar formats.
 
-**Environment variables**
+## How it works
 
-| Variable | Purpose |
+The CLI splits the comments file into individual requests and sends them one at a time to Gemini 2.5 Flash. It checks the cited evidence against the full final regulation and downgrades unsupported verdicts. For long regulations it uses BM25 to select relevant clauses for Gemini.
+
+| Environment variable | Purpose |
 | --- | --- |
-| `GEMINI_API_KEY` | Required for AI analysis. The CLI also accepts `GEMINI_API_KEY_2` ... `_10` and rotates to the next key on a rate limit. The web server uses the first key it finds. |
-| `MAX_FULL_CONTEXT_CHARS` | Optional. Regulation text up to this length (default 60000 characters) is sent to the model in full. Longer text goes through BM25 retrieval. |
+| `GEMINI_API_KEY` | Required for the CLI. Set `GEMINI_API_KEY_2` through `GEMINI_API_KEY_10` to provide fallback keys for rate limits. |
+| `MAX_FULL_CONTEXT_CHARS` | Optional. Regulations longer than this threshold use BM25 retrieval. The default is 60,000 characters. |
 
-## Uploading your own documents
+## Analysis API
 
-Choose **Input / Upload Files** and upload one file for each role: Draft (optional context), Comments (requests to evaluate), and Final (the authoritative outcome). Supported text-bearing formats: PDF, DOCX, XLSX, XLS, TXT, MD, CSV, JSON, XML, and HTML. The workflow is intended for different regulatory domains, industries, regulators, and jurisdictions; the bundled electricity-sector files are only sample data. Review parsed comments before running the analysis because unusual document layouts may need manual correction.
+Run `npm run dev` to start the Express API on port 3000, or use `npm run build` followed by `npm start`. The API provides health checks, document extraction, comment analysis, and Excel export. If Gemini is unavailable, the API can return a labeled keyword heuristic. That fallback cites no evidence and marks nothing as verified.
 
-Scanned/image-only PDFs are not OCR-processed yet. Password-protected or malformed files may fail extraction.
+## Project structure
 
-## How long documents are handled
+- `verify.ts` runs the comparator from the command line.
+- `server.ts` exposes the analysis API.
+- `src/services/` contains comment parsing, BM25 retrieval, and evidence verification.
+- `test/analysis.test.ts` covers the analysis and retrieval logic.
+- `comments.pdf`, `draft.pdf`, and `final.pdf` are the benchmark inputs. `results.json` and `results.xlsx` are example outputs.
 
-- **Short regulations** (the benchmark final is about 10,600 characters) are sent to the model in full, so it can see every clause.
-- **Long regulations** are split into clauses, ranked against the comment with BM25 (word matching, not semantic), and only the top clauses are sent. Each result records how much text the model saw in `context_mode` (`full`, `retrieved` or `truncated`).
-- The evidence check always runs against the **full** cleaned final text, not only the clauses the model was shown.
-- BM25 can miss a clause that uses different wording from the comment. For very long documents, adding embeddings would help.
-
-## Fallback behaviour
-
-If there is no API key, or the model call fails or returns an unusable reply, the server falls back to a simple keyword-overlap check. Those results are clearly labelled **"Keyword heuristic (no AI model)"**, cite no evidence and are never marked as verified.
+Run `npm test` for the unit tests and `npm run lint` for TypeScript checks.
 
 ## Limitations
 
-- **No accuracy measurement yet.** There is no labelled test set, so the quality of the verdicts has not been measured.
-- **The evidence check proves a quote exists, not that the verdict is right.** A model can cite a real sentence and still misjudge it.
-- Temperature 0 and a fixed JSON schema make output consistent, but an LLM is not strictly deterministic.
-- Scanned/image-only PDFs require OCR, which is not included yet. The comment splitter is layout-sensitive, so review and edit parsed comments before analysis.
-- Comment splitting is regex-based and can mis-split unusual layouts, which is why the review step exists.
-- Comments are analysed one after another, and custom analyses live only in browser memory (lost on refresh).
-- Prototype security: no authentication, open CORS, no rate limiting.
-
-## Possible improvements
-
-- A hand-labelled benchmark to measure accuracy.
-- Embedding-based retrieval alongside BM25.
-- Draft-versus-final comparison, so text that was already in the draft is not treated as a new adoption.
-- Parallel comment analysis with rate limiting, and saved analysis history.
+- No labeled test set is available to measure verdict accuracy.
+- Evidence verification checks whether the quoted text appears in the final regulation. A matching quote can still support an incorrect interpretation.
+- BM25 can miss clauses that use different wording from the comment.

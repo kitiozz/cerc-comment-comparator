@@ -35,6 +35,7 @@ class Passage:
 
 
 class Verdict(BaseModel):
+    requested_outcomes: list[str]
     classification: Literal["ACCEPTED", "PARTIALLY ACCEPTED", "REJECTED"]
     issue: str
     justification: str
@@ -42,6 +43,7 @@ class Verdict(BaseModel):
 
 
 class ReviewedRequirement(BaseModel):
+    requirement_number: int
     requirement: str
     supported: bool
     evidence_numbers: list[int]
@@ -53,10 +55,15 @@ class CoverageReview(BaseModel):
 
 
 COVERAGE_INSTRUCTION = """Independently audit the evidence for the stakeholder comment.
-Start from the original comment and list EVERY distinct material requirement, including
-qualifiers, scope, exceptions and authorities. Split requests joined by 'and' or 'or' when
-they ask for different outcomes or cover separate categories. Treat background and examples
-as context. For each requirement, mark it supported only when one or more numbered quotes
+Review every supplied numbered outcome. Return one review entry per outcome, using its
+number unchanged, even when no evidence supports it. Check the original comment for any
+material outcome the supplied list omitted, especially operating ranges, speed, thresholds,
+and exceptions. Report each omitted outcome with requirement_number 0. Treat background,
+examples, and questions illustrating a concern as context. Express each requirement as
+an operative outcome for the regulated system, not as a statement about the commenter's opinion.
+When a commenter supports keeping a proposed provision, check whether the final rule
+requires that provision. The final quotes do not need to name the commenter or record
+their support. For each requirement, mark it supported only when one or more numbered quotes
 explicitly establish the outcome as requested. Related language, evidence that covers only
 a narrower case, and statements of what commenters requested are insufficient. List the
 quote numbers that support each supported requirement. Mark any missing, ambiguous, or
@@ -85,20 +92,30 @@ contrary outcome. Mention limitations in the available passages when relevant.
 Consider the regulator's explanation of what was adopted, revised, or dropped. If a
 comment asks to clarify a burdensome proposal and the regulator drops it, explain whether
 dropping it addresses the concern and distinguish that from adopting the requested clarification.
+Before giving a verdict, list every distinct material requested outcome in requested_outcomes.
+Give each operating range, threshold, exception, timing condition, and decision-making
+authority its own entry when supported or requested by the commenter. An endorsement of
+a test program can include distinct requests about light conditions and testing speeds.
+Examples describing an incident are background unless explicitly requested as conditions.
 Evaluate the entire request, including scope, exceptions and who has authority. Do not
 confuse consultation with decision-making authority. A statement of concern is not a
-request for the regulated party to act on its own. Quote contiguous final-rule text
-verbatim as evidence. For acceptance, supply quotes for every requested element. Use an
+request for the regulated party to act on its own. When a commenter supports a proposal,
+evaluate whether the final rule retains the supported provisions. Quote contiguous
+final-rule text verbatim as evidence. For acceptance, supply quotes identifying the
+regulated requirement and supporting each requested condition or range. Use an
 empty evidence list when no relevant text is available."""
 
 
 def normalize(text: str) -> str:
-    return " ".join(unicodedata.normalize("NFKC", text).replace("\u00ad", "").split())
+    text = unicodedata.normalize("NFKC", text).replace("\u00ad", "")
+    text = re.sub(r"(?<=[^\W\d_])[-\u2010][ \t]*\r?\n[ \t]*(?=[^\W\d_])", "-", text)
+    return " ".join(text.split())
 
 
 def read_pdf(path: Path) -> list[str]:
     with pymupdf.open(path) as document:
-        pages = [normalize(page.get_text(sort=True)) for page in document]
+        # Preserve the PDF's text flow so adjacent columns do not mix.
+        pages = [normalize(page.get_text(sort=False)) for page in document]
     if not any(pages):
         raise ValueError(f"No selectable text in {path}. Run OCR before using this PDF.")
     return pages
@@ -215,27 +232,32 @@ def verify_quotes(quotes: list[str], pages: list[str]) -> list[dict]:
     return evidence
 
 
-def coverage_status(review: CoverageReview, evidence_count: int) -> str:
+def coverage_status(review: CoverageReview, verified_numbers: set[int], requested_count: int) -> str:
     matches = [
         bool(item.requirement.strip()) and item.supported and bool(item.evidence_numbers)
-        and all(1 <= number <= evidence_count for number in item.evidence_numbers)
+        and all(number in verified_numbers for number in item.evidence_numbers)
         for item in review.requirements
     ]
-    if matches and all(matches):
+    reviewed_numbers = sorted(item.requirement_number for item in review.requirements)
+    if requested_count and reviewed_numbers == list(range(1, requested_count + 1)) and all(matches):
         return "ACCEPTED"
     if any(matches):
         return "PARTIALLY ACCEPTED"
     return "REJECTED"
 
 
-def audit_coverage(client, model: str, comment: str, evidence: list[dict]) -> CoverageReview:
+def audit_coverage(client, model: str, comment: str, requested: list[str], evidence: list[dict]) -> CoverageReview:
     response = client.models.generate_content(
         model=model,
         contents=json.dumps({
             "stakeholder_comment": comment,
+            "requested_outcomes": [
+                {"number": number, "outcome": outcome}
+                for number, outcome in enumerate(requested, 1)
+            ],
             "verified_final_quotes": [
                 {"number": number, "quote": item["quote"]}
-                for number, item in enumerate(evidence, 1)
+                for number, item in enumerate(evidence, 1) if item["verified"]
             ],
         }, ensure_ascii=False),
         config=types.GenerateContentConfig(
@@ -268,30 +290,36 @@ def classify(client, model, comment, draft_matches, final_matches, final_pages) 
     verified = bool(evidence) and all(item["verified"] for item in evidence)
     result = {
         "classification_status": verdict.classification,
+        "requested_outcomes": verdict.requested_outcomes,
         "issue_flagged": verdict.issue,
         "justification": verdict.justification,
         "evidence_verified": verified,
         "evidence": evidence,
     }
-    if verdict.classification != "REJECTED" and not verified:
-        result.update(
-            model_classification_status=verdict.classification,
-            classification_status="REJECTED",
-            grounding_warning="The model's supporting quotes could not all be verified.",
-        )
-    elif verdict.classification == "ACCEPTED":
-        review = audit_coverage(client, model, comment, evidence)
-        classification = coverage_status(review, len(evidence))
+    verified_numbers = {number for number, item in enumerate(evidence, 1) if item["verified"]}
+    if verified_numbers and (
+        verdict.classification == "ACCEPTED" or (verdict.classification == "PARTIALLY ACCEPTED" and not verified)
+    ):
+        review = audit_coverage(client, model, comment, verdict.requested_outcomes, evidence)
+        classification = coverage_status(review, verified_numbers, len(verdict.requested_outcomes))
+        if verdict.classification == "PARTIALLY ACCEPTED" and classification == "ACCEPTED":
+            classification = "PARTIALLY ACCEPTED"
         result["coverage_review"] = review.model_dump()["requirements"]
-        if classification != "ACCEPTED":
+        if classification != verdict.classification:
             result.update(
-                model_classification_status="ACCEPTED",
+                model_classification_status=verdict.classification,
                 model_justification=verdict.justification,
                 classification_status=classification,
                 justification=" ".join(item.reason for item in review.requirements)
                 or "The evidence review did not identify any supported requirements.",
                 grounding_warning="The evidence review could not support every material requirement.",
             )
+    elif verdict.classification != "REJECTED" and not verified:
+        result.update(
+            model_classification_status=verdict.classification,
+            classification_status="REJECTED",
+            grounding_warning="The model's supporting quotes could not all be verified.",
+        )
     return result
 
 

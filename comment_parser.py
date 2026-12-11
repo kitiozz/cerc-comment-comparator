@@ -16,6 +16,14 @@ NUMBERED = re.compile(
 )
 PAGE_LABEL = re.compile(r"^Page\s+(?:[A-Za-z]+|\d+)$", re.I)
 LETTER_DATE = re.compile(r"^[A-Za-z]+ \d{1,2}, \d{4}$")
+NUMBERED_HEADING = re.compile(r"^\d{1,2}[.)]\s+\S")
+SECTION_MARKER = "## "
+
+
+def styled_line(spans: list[dict], flag: int) -> bool:
+    total = sum(len(span["text"].strip()) for span in spans)
+    styled = sum(len(span["text"].strip()) for span in spans if span["flags"] & flag)
+    return bool(total) and styled / total >= 0.8
 
 
 def read_comment_text(path: Path) -> str:
@@ -44,19 +52,34 @@ def read_comment_text(path: Path) -> str:
         for block in page:
             lines = []
             was_bold = False
+            section_heading = False
             for line in block["lines"]:
                 spans = [span for span in line["spans"] if span["size"] >= body_size * 0.9]
                 text = "".join(span["text"] for span in spans).strip()
-                if not text or PAGE_LABEL.fullmatch(text) or LETTER_DATE.fullmatch(text):
+                if not text or text.isdecimal() or PAGE_LABEL.fullmatch(text) or LETTER_DATE.fullmatch(text):
                     continue
-                bold = all(span["flags"] & pymupdf.TEXT_FONT_BOLD for span in spans if span["text"].strip())
-                if lines and (bold != was_bold or ORDINAL.match(text)):
-                    paragraphs.append("\n".join(lines))
+                bold = styled_line(spans, pymupdf.TEXT_FONT_BOLD)
+                words = re.findall(r"[^\W\d_]+", text)
+                italic_title = (
+                    not bold and styled_line(spans, pymupdf.TEXT_FONT_ITALIC)
+                    and 2 <= len(words) <= 10 and text[0].isupper()
+                    and not text.endswith((".", ",", ";", "!", "?"))
+                    and sum(word[0].isupper() for word in words) / len(words) >= 0.6
+                )
+                starts_heading = italic_title or (bold and bool(NUMBERED_HEADING.match(text)))
+                if lines and (bold != was_bold or ORDINAL.match(text) or starts_heading):
+                    paragraphs.append((SECTION_MARKER if section_heading else "") + "\n".join(lines))
                     lines = []
+                if not lines:
+                    section_heading = starts_heading
+                if italic_title:
+                    paragraphs.append(SECTION_MARKER + text)
+                    section_heading = False
+                    continue
                 lines.append(text)
                 was_bold = bold
             if lines:
-                paragraphs.append("\n".join(lines))
+                paragraphs.append((SECTION_MARKER if section_heading else "") + "\n".join(lines))
         page_paragraphs.append(paragraphs)
     return "\n\n".join(part for page in page_paragraphs for part in page)
 
@@ -74,15 +97,17 @@ def letter_comments(text: str) -> list[str]:
     ]
     sections: list[tuple[str, list[str]]] = []
     for paragraph in paragraphs:
-        if paragraph.casefold() in {"summary", "conclusion"}:
+        explicit_heading = paragraph.startswith(SECTION_MARKER)
+        title = paragraph.removeprefix(SECTION_MARKER)
+        if title.casefold() in {"summary", "conclusion"} or title.casefold().startswith("thank you "):
             break
-        words = re.findall(r"[^\W\d_]+", paragraph)
-        if (
+        words = re.findall(r"[^\W\d_]+", title)
+        if explicit_heading or (
             3 <= len(words) <= 24
-            and not paragraph.endswith((".", "!", "?", ";"))
+            and not title.endswith((".", "!", "?", ";"))
             and sum(word[0].isupper() for word in words) / len(words) >= 0.55
         ):
-            sections.append((paragraph, []))
+            sections.append((title, []))
         elif sections:
             sections[-1][1].append(paragraph)
 

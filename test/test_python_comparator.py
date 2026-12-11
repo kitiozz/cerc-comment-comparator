@@ -1,5 +1,7 @@
 from contextlib import closing
+from pathlib import Path
 import sqlite3
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
@@ -8,15 +10,51 @@ from uuid import uuid4
 import chromadb
 from chromadb.config import Settings
 import numpy as np
+import pymupdf
 
-from comment_parser import parse_comments
+from comment_parser import parse_comments, read_comment_text
 from main import (
     CoverageReview, Passage, ReviewedRequirement, Verdict, classify, combine_hits,
-    coverage_status, keyword_index, passages, retrieve, verify_quotes,
+    coverage_status, keyword_index, passages, read_pdf, retrieve, verify_quotes,
 )
 
 
 class ComparatorTests(unittest.TestCase):
+    def test_reads_columns_in_pdf_text_order_and_joins_wrapped_hyphens(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "columns.pdf"
+            with pymupdf.open() as document:
+                page = document.new_page()
+                page.insert_text((30, 50), "The rule requires input-")
+                page.insert_text((30, 65), "controlled compression.")
+                page.insert_text((330, 50), "This starts the next column.")
+                document.save(path)
+            pages = read_pdf(path)
+        self.assertTrue(verify_quotes(["The rule requires input-controlled compression."], pages)[0]["verified"])
+
+    def test_splits_bold_numbered_and_italic_subheadings_in_original_pdf(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "letter.pdf"
+            with pymupdf.open() as document:
+                page = document.new_page()
+                for index, (text, font) in enumerate([
+                    ("Dear Commissioners:", "helv"),
+                    ("1) Set Product Requirements", "hebo"),
+                    ("Output Limit", "heit"),
+                    ("Please cap the maximum output.", "helv"),
+                    ("Gain Requirement", "heit"),
+                    ("Please specify the maximum gain.", "helv"),
+                    ("2) Clarify Product Labeling", "hebo"),
+                    ("Please include an emergency contact.", "helv"),
+                    ("Sincerely,", "helv"),
+                ]):
+                    page.insert_text((45, 50 + 19 * index), text, fontname=font)
+                document.save(path)
+            comments = parse_comments(read_comment_text(path))
+        self.assertEqual([item.splitlines()[0] for item in comments], [
+            "Output Limit", "Gain Requirement", "2) Clarify Product Labeling",
+        ])
+
     def test_parses_numbered_requests_and_discards_cover_note(self):
         self.assertEqual(
             parse_comments("Cover note\n1. Revise the deadline.\n2. Add an exemption."),
@@ -69,18 +107,21 @@ class ComparatorTests(unittest.TestCase):
         self.assertTrue(any(hit["text"] == change and hit["source"] == "keyword" for hit in hits))
 
     def test_coverage_requires_every_requirement_to_reference_verified_evidence(self):
-        covered = ReviewedRequirement(requirement="One", supported=True, evidence_numbers=[1], reason="Shown.")
-        invalid = ReviewedRequirement(requirement="Two", supported=True, evidence_numbers=[2], reason="Missing quote.")
-        self.assertEqual(coverage_status(CoverageReview(requirements=[covered, invalid]), 1), "PARTIALLY ACCEPTED")
-        self.assertEqual(coverage_status(CoverageReview(requirements=[covered]), 1), "ACCEPTED")
-        self.assertEqual(coverage_status(CoverageReview(requirements=[]), 1), "REJECTED")
+        covered = ReviewedRequirement(requirement_number=1, requirement="One", supported=True, evidence_numbers=[1], reason="Shown.")
+        invalid = ReviewedRequirement(requirement_number=2, requirement="Two", supported=True, evidence_numbers=[2], reason="Missing quote.")
+        self.assertEqual(coverage_status(CoverageReview(requirements=[covered, invalid]), {1}, 2), "PARTIALLY ACCEPTED")
+        self.assertEqual(coverage_status(CoverageReview(requirements=[covered]), {1}, 1), "ACCEPTED")
+        self.assertEqual(coverage_status(CoverageReview(requirements=[covered]), {1}, 2), "PARTIALLY ACCEPTED")
+        self.assertEqual(coverage_status(CoverageReview(requirements=[]), {1}, 1), "REJECTED")
 
     def test_full_acceptance_is_downgraded_if_real_quote_covers_only_one_element(self):
         quote = "The final rule provides an exception for public safety."
-        initial = Verdict(classification="ACCEPTED", issue="Scope", justification="Adopted.", evidence=[quote])
+        initial = Verdict(requested_outcomes=["Public safety", "Other important interests"],
+                          classification="ACCEPTED", issue="Scope", justification="Adopted.",
+                          evidence=["Unverified quotation.", quote])
         audit = CoverageReview(requirements=[
-            ReviewedRequirement(requirement="Public safety", supported=True, evidence_numbers=[1], reason="Covered."),
-            ReviewedRequirement(requirement="Other important interests", supported=False, evidence_numbers=[], reason="Omitted."),
+            ReviewedRequirement(requirement_number=1, requirement="Public safety", supported=True, evidence_numbers=[2], reason="Covered."),
+            ReviewedRequirement(requirement_number=2, requirement="Other important interests", supported=False, evidence_numbers=[], reason="Omitted."),
         ])
         client = Mock()
         client.models.generate_content.side_effect = [
@@ -88,5 +129,16 @@ class ComparatorTests(unittest.TestCase):
         ]
         result = classify(client, "test", "Include public safety and other important interests.", [], [], [quote])
         self.assertEqual(result["classification_status"], "PARTIALLY ACCEPTED")
-        self.assertTrue(result["evidence_verified"])
+        self.assertFalse(result["evidence_verified"])
         self.assertEqual(client.models.generate_content.call_count, 2)
+        audit_input = client.models.generate_content.call_args.kwargs["contents"]
+        self.assertIn(quote, audit_input)
+        self.assertNotIn("Unverified quotation.", audit_input)
+
+        initial.classification = "PARTIALLY ACCEPTED"
+        client.models.generate_content.side_effect = [
+            SimpleNamespace(text=initial.model_dump_json()), SimpleNamespace(text=audit.model_dump_json()),
+        ]
+        result = classify(client, "test", "Include public safety and other important interests.", [], [], [quote])
+        self.assertEqual(result["classification_status"], "PARTIALLY ACCEPTED")
+        self.assertEqual(result["coverage_review"][0]["evidence_numbers"], [2])

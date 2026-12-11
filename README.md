@@ -11,11 +11,11 @@ python -m pip install -r requirements.txt
 python main.py --comments comments.pdf --draft draft.pdf --final final.pdf --output comparison.json
 ```
 
-The Python CLI accepts PDFs with selectable text. Run OCR on scanned files before using them. The draft is optional. The parser recognizes numbered submissions and formal comment letters with topic headings and ordered requests. Review extracted comments when working with unfamiliar formats.
+The Python CLI accepts PDFs with selectable text. Run OCR on scanned files before using them. The draft is optional. The parser recognizes numbered submissions and formal comment letters with topic headings and ordered requests, including bold numbered headings and short italic subheadings. Regulation extraction preserves the PDF's text flow across columns. Review extracted comments when working with unfamiliar formats.
 
 PyMuPDF extracts text. The local all-MiniLM-L6-v2 model embeds regulation passages and stakeholder requests. The CLI combines ChromaDB cosine search with SQLite FTS5 keyword ranking, including a search for passages where the regulator explains what it adopted or dropped. The JSON report records each retrieved passage and how it was found.
 
-The CLI checks Gemini's quotes against the full extracted final regulation. A proposed `ACCEPTED` verdict goes through a separate Gemini call that reviews every material requirement against just the verified quotes. The CLI keeps full acceptance only when every requirement has a valid reference to supporting evidence. The report records the review and any downgrade.
+The CLI checks Gemini's quotes against the full extracted final regulation. A proposed `ACCEPTED` verdict goes through a separate Gemini call that reviews each numbered outcome against the verified quotes and checks the comment for omitted outcomes. The same review checks partial acceptance when only some quotes verify. The CLI keeps full acceptance only when the review accounts for every outcome and supplies a valid reference to supporting evidence. The report records the outcomes, review, and any downgrade.
 
 ChromaDB runs locally in memory by default. Pass `--chroma-dir .chroma/db` to retain a separate collection per comparison on disk. The first run downloads the embedding model into `.chroma/embeddings`. Gemini receives each comment and the retrieved passages for classification. The CLI has no browser interface.
 

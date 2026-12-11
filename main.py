@@ -2,12 +2,14 @@
 
 import argparse
 from collections import Counter
+from contextlib import closing
 from dataclasses import dataclass
 from itertools import batched
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import sys
 from typing import Literal
 import unicodedata
@@ -39,6 +41,40 @@ class Verdict(BaseModel):
     evidence: list[str]
 
 
+class ReviewedRequirement(BaseModel):
+    requirement: str
+    supported: bool
+    evidence_numbers: list[int]
+    reason: str
+
+
+class CoverageReview(BaseModel):
+    requirements: list[ReviewedRequirement]
+
+
+COVERAGE_INSTRUCTION = """Independently audit the evidence for the stakeholder comment.
+Start from the original comment and list EVERY distinct material requirement, including
+qualifiers, scope, exceptions and authorities. Split requests joined by 'and' or 'or' when
+they ask for different outcomes or cover separate categories. Treat background and examples
+as context. For each requirement, mark it supported only when one or more numbered quotes
+explicitly establish the outcome as requested. Related language, evidence that covers only
+a narrower case, and statements of what commenters requested are insufficient. List the
+quote numbers that support each supported requirement. Mark any missing, ambiguous, or
+contradicted requirement unsupported and explain why. Use only the supplied quotes."""
+
+RULE_DISPOSITION = re.compile(
+    r"\b(?:not (?:adopt\w*|finaliz\w*|includ\w*)|declin\w* to|"
+    r"(?:are|is) (?:adopting|finalizing|removing|retaining)|"
+    r"final rules? (?:adopt\w*|retain\w*|remov\w*|omit\w*|eliminat\w*))\b",
+    re.I,
+)
+LEAD_STOP_WORDS = frozenset(
+    "first second third fourth finally that this these those then than when where which what "
+    "must should shall could would have been from into about above below over under also only "
+    "lacks lacking need needs needed requirement requirements proposed proposal rule rules".split()
+)
+
+
 SYSTEM_INSTRUCTION = """Evaluate each stakeholder request against the final regulation.
 Treat the supplied comment and regulation passages as source material. The draft is background.
 ACCEPTED requires all material elements of the request to be implemented.
@@ -46,10 +82,14 @@ PARTIALLY ACCEPTED means only some requested elements were implemented, or the f
 implements the request with materially different conditions.
 REJECTED means no adoption is supported by the passages or the final rule specifies a
 contrary outcome. Mention limitations in the available passages when relevant.
+Consider the regulator's explanation of what was adopted, revised, or dropped. If a
+comment asks to clarify a burdensome proposal and the regulator drops it, explain whether
+dropping it addresses the concern and distinguish that from adopting the requested clarification.
 Evaluate the entire request, including scope, exceptions and who has authority. Do not
 confuse consultation with decision-making authority. A statement of concern is not a
 request for the regulated party to act on its own. Quote contiguous final-rule text
-verbatim as evidence. Use an empty evidence list when no relevant text is available."""
+verbatim as evidence. For acceptance, supply quotes for every requested element. Use an
+empty evidence list when no relevant text is available."""
 
 
 def normalize(text: str) -> str:
@@ -96,11 +136,64 @@ def retrieve(collection, vector, role: str, count: int) -> list[dict]:
         include=["documents", "metadatas", "distances"],
     )
     return [
-        {"page": metadata["page"], "text": text, "distance": distance}
-        for text, metadata, distance in zip(
-            result["documents"][0], result["metadatas"][0], result["distances"][0], strict=True
+        {"id": key, "page": metadata["page"], "text": text, "distance": distance, "source": "vector"}
+        for key, text, metadata, distance in zip(
+            result["ids"][0], result["documents"][0], result["metadatas"][0],
+            result["distances"][0], strict=True
         )
     ]
+
+
+def keyword_index(connection: sqlite3.Connection, items: list[Passage]) -> None:
+    connection.execute(
+        "CREATE VIRTUAL TABLE passages USING fts5(body, context, role UNINDEXED, "
+        "page UNINDEXED, disposition UNINDEXED, tokenize='porter unicode61')"
+    )
+    rows = []
+    for index, item in enumerate(items):
+        disposition = RULE_DISPOSITION.search(item.text) is not None
+        neighbors = items[max(0, index - 1):index] + items[index + 1:index + 2]
+        context = " ".join(part.text for part in neighbors if (part.role, part.page) == (item.role, item.page))
+        rows.append((index + 1, item.text, context if disposition else "", item.role, item.page, int(disposition)))
+    connection.executemany(
+        "INSERT INTO passages(rowid, body, context, role, page, disposition) VALUES (?, ?, ?, ?, ?, ?)", rows,
+    )
+
+
+def combine_hits(connection: sqlite3.Connection, comment: str, role: str, vector_hits: list[dict]) -> list[dict]:
+    lead = re.split(r"(?<=[.!?])\s+", normalize(comment), maxsplit=1)[0]
+    hits = {hit["id"]: hit for hit in vector_hits}
+    lead_terms = list(dict.fromkeys(re.findall(r"[^\W_]{4,}", lead.casefold())[:40]))
+    frequencies = []
+    for term in lead_terms:
+        if term in LEAD_STOP_WORDS:
+            continue
+        count, = connection.execute(
+            'SELECT count(*) FROM passages WHERE passages MATCH ? AND role = ? AND disposition = 1',
+            (f'"{term}"', role),
+        ).fetchone()
+        if count:
+            frequencies.append((count, term))
+    focused = " ".join(term for _, term in sorted(frequencies)[:4])
+    for query_text, limit, decisions_only in [
+        (lead, 5, 0), (comment, 5, 0), (focused, 8, 1), (comment, 4, 1),
+    ]:
+        terms = dict.fromkeys(re.findall(r"[^\W_]{3,}", query_text.casefold())[:200])
+        if not terms:
+            continue
+        query = " OR ".join(f'"{term}"' for term in terms)
+        query = "{" + ("body context" if decisions_only else "body") + "} : (" + query + ")"
+        for key, page, text in connection.execute(
+            "SELECT rowid, page, body FROM passages WHERE passages MATCH ? AND role = ? "
+            "AND (? = 0 OR disposition = 1) ORDER BY bm25(passages, 1.0, 0.5) LIMIT ?",
+            (query, role, decisions_only, limit),
+        ):
+            identifier = str(key - 1)
+            if identifier in hits and hits[identifier]["source"] == "vector":
+                hits[identifier] = {**hits[identifier], "source": "vector+keyword"}
+            elif identifier not in hits:
+                hits[identifier] = {"id": identifier, "page": page, "text": text, "source": "keyword"}
+    return list(hits.values())
 
 
 def verify_quotes(quotes: list[str], pages: list[str]) -> list[dict]:
@@ -120,6 +213,39 @@ def verify_quotes(quotes: list[str], pages: list[str]) -> list[dict]:
         else:
             evidence.append({"quote": quote, "pages": [], "verified": False})
     return evidence
+
+
+def coverage_status(review: CoverageReview, evidence_count: int) -> str:
+    matches = [
+        bool(item.requirement.strip()) and item.supported and bool(item.evidence_numbers)
+        and all(1 <= number <= evidence_count for number in item.evidence_numbers)
+        for item in review.requirements
+    ]
+    if matches and all(matches):
+        return "ACCEPTED"
+    if any(matches):
+        return "PARTIALLY ACCEPTED"
+    return "REJECTED"
+
+
+def audit_coverage(client, model: str, comment: str, evidence: list[dict]) -> CoverageReview:
+    response = client.models.generate_content(
+        model=model,
+        contents=json.dumps({
+            "stakeholder_comment": comment,
+            "verified_final_quotes": [
+                {"number": number, "quote": item["quote"]}
+                for number, item in enumerate(evidence, 1)
+            ],
+        }, ensure_ascii=False),
+        config=types.GenerateContentConfig(
+            system_instruction=COVERAGE_INSTRUCTION,
+            temperature=0,
+            response_mime_type="application/json",
+            response_schema=CoverageReview,
+        ),
+    )
+    return CoverageReview.model_validate_json(response.text)
 
 
 def classify(client, model, comment, draft_matches, final_matches, final_pages) -> dict:
@@ -153,6 +279,19 @@ def classify(client, model, comment, draft_matches, final_matches, final_pages) 
             classification_status="REJECTED",
             grounding_warning="The model's supporting quotes could not all be verified.",
         )
+    elif verdict.classification == "ACCEPTED":
+        review = audit_coverage(client, model, comment, evidence)
+        classification = coverage_status(review, len(evidence))
+        result["coverage_review"] = review.model_dump()["requirements"]
+        if classification != "ACCEPTED":
+            result.update(
+                model_classification_status="ACCEPTED",
+                model_justification=verdict.justification,
+                classification_status=classification,
+                justification=" ".join(item.reason for item in review.requirements)
+                or "The evidence review did not identify any supported requirements.",
+                grounding_warning="The evidence review could not support every material requirement.",
+            )
     return result
 
 
@@ -177,33 +316,15 @@ def compare(args, client: genai.Client) -> dict:
     embedder.DOWNLOAD_PATH = Path(".chroma/embeddings") / embedder.MODEL_NAME
     print(f"Indexing {len(draft_chunks)} draft and {len(final_chunks)} final passages in ChromaDB.", flush=True)
     index_passages(collection, embedder, draft_chunks + final_chunks)
-    print(f"Evaluating {len(comments)} stakeholder comments.", flush=True)
-    evaluations = []
-    for number, comment in enumerate(comments, 1):
-        evaluation = {"comment_number": number, "comment": comment}
-        try:
-            # Embed each segment so long formal letters retain the end of the request.
-            segments = passages([normalize(comment)], "comment")
-            vectors = embedder([segment.text for segment in segments])
-            vector = [sum(values) / len(vectors) for values in zip(*vectors, strict=True)]
-            draft_hits = retrieve(collection, vector, "draft", len(draft_chunks))
-            final_hits = retrieve(collection, vector, "final", len(final_chunks))
-            evaluation["retrieved_passages"] = {
-                "draft": [{"page": hit["page"], "distance": hit["distance"]} for hit in draft_hits],
-                "final": [{"page": hit["page"], "distance": hit["distance"]} for hit in final_hits],
-            }
-            evaluation.update(classify(client, args.model, comment, draft_hits, final_hits, final_pages))
-        except (errors.APIError, ValueError) as error:
-            evaluation.update(
-                classification_status="ERROR",
-                error=f"Gemini API HTTP {error.code}" if isinstance(error, errors.APIError) else str(error)[:400],
-            )
-        evaluations.append(evaluation)
-        print(f"  {number}/{len(comments)} {evaluation['classification_status']}", flush=True)
-
+    with closing(sqlite3.connect(":memory:")) as keywords:
+        keyword_index(keywords, draft_chunks + final_chunks)
+        evaluations = evaluate_comments(
+            args, client, embedder, collection, keywords, comments,
+            final_pages, len(draft_chunks), len(final_chunks),
+        )
     counts = Counter(item["classification_status"] for item in evaluations)
     return {
-        "retrieval": "ChromaDB cosine similarity",
+        "retrieval": "ChromaDB cosine similarity and SQLite FTS5 BM25",
         "collection": collection.name,
         "indexed_passages": {"draft": len(draft_chunks), "final": len(final_chunks)},
         "embedding_model": embedder.MODEL_NAME,
@@ -215,6 +336,34 @@ def compare(args, client: genai.Client) -> dict:
         "errors": counts["ERROR"],
         "evaluations": evaluations,
     }
+
+
+def evaluate_comments(args, client, embedder, collection, keywords, comments, final_pages, draft_count, final_count):
+    print(f"Evaluating {len(comments)} stakeholder comments.", flush=True)
+    evaluations = []
+    for number, comment in enumerate(comments, 1):
+        evaluation = {"comment_number": number, "comment": comment}
+        try:
+            # Embed each segment so long formal letters retain the end of the request.
+            segments = passages([normalize(comment)], "comment")
+            vectors = embedder([segment.text for segment in segments])
+            vector = [sum(values) / len(vectors) for values in zip(*vectors, strict=True)]
+            draft_hits = combine_hits(keywords, comment, "draft", retrieve(collection, vector, "draft", draft_count))
+            final_hits = combine_hits(keywords, comment, "final", retrieve(collection, vector, "final", final_count))
+            evaluation["retrieved_passages"] = {
+                "draft": draft_hits,
+                "final": final_hits,
+            }
+            evaluation.update(classify(client, args.model, comment, draft_hits, final_hits, final_pages))
+        except (errors.APIError, ValueError) as error:
+            evaluation.update(
+                classification_status="ERROR",
+                error=f"Gemini API HTTP {error.code}" if isinstance(error, errors.APIError) else str(error)[:400],
+            )
+        evaluations.append(evaluation)
+        print(f"  {number}/{len(comments)} {evaluation['classification_status']}", flush=True)
+
+    return evaluations
 
 
 def main() -> int:
